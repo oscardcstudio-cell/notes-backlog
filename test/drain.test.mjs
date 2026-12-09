@@ -54,6 +54,16 @@ test('categorizeBySubject: aliasMap résout alias → id', () => {
     assert.equal(r.via, 'prefix');
 });
 
+test('categorizeBySubject: « note » dans une phrase ordinaire ne déclenche pas la passe préfixe', () => {
+    // Faux positif signalé côté hooks (« la note est de 5/10 ») : ici le préfixe est ancré
+    // en tête et exige « note <alias>: » avec un alias connu.
+    const subjects = [{ id: 'produit', filePath: 'p.md', keywords: [] }, { id: 'est', filePath: 'e.md', keywords: [] }];
+    for (const t of ['la note est de 5/10', 'Note : à revoir', 'note: idée en vrac', 'à noter : produit', 'Note est de 5/10 : bof']) {
+        assert.equal(categorizeBySubject(t, subjects), null, t);
+    }
+    assert.equal(categorizeBySubject('note produit: la note est de 5/10', subjects).via, 'prefix');
+});
+
 test('categorizeBySubject: fallback keywords quand pas de préfixe', () => {
     const r = categorizeBySubject('blabla infra serveur', [{ id: 'tech-ops', filePath: 't.md', keywords: ['infra'] }]);
     assert.equal(r.via, 'keywords');

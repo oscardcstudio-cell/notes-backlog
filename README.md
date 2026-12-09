@@ -286,6 +286,12 @@ notes-audit .planning/notes \
   --baseline .planning/notes-audit-baseline.json
 ```
 
+`--repo-files` peut lister tout le repo (`git ls-files`, images comprises) : seuls les fichiers visés par
+une ancre d'item RÉSOLU sont lus (depuis v1.7.0). Un fichier visé plus gros que `--max-file-bytes`
+(1 Mio par défaut) ou binaire n'est vérifié qu'en existence : ni ligne ni symbole, donc pas de faux
+dangling. Avant v1.7.0, chaque fichier listé était lu en texte et un repo chargé d'images faisait tomber
+Node en heap out of memory.
+
 ### Ancres code : trois formes
 
 ```markdown

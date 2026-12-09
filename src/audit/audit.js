@@ -455,13 +455,22 @@ export function flattenPlanRefs(plan, refKey = 'notes_ref') {
     return groups.flatMap(g => (g && Array.isArray(g[refKey]) ? g[refKey] : []));
 }
 
-function parseArgv(argv) {
+/**
+ * Options qu'on peut répéter (`--index a.md --index b.md`). Les autres gardent la
+ * dernière valeur. Sans cette liste, chaque `--index` écrasait le précédent : l'aide
+ * annonçait « répétable » mais seul le dernier index était audité, les autres étaient
+ * lus comme de simples fichiers de notes.
+ */
+const REPEATABLE_FLAGS = new Set(['index']);
+
+export function parseArgv(argv) {
     const out = { _: [] };
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i];
         if (a.startsWith('--')) {
             const [k, inline] = a.slice(2).split('=');
-            out[k] = inline !== undefined ? inline : (argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : true);
+            const v = inline !== undefined ? inline : (argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : true);
+            out[k] = REPEATABLE_FLAGS.has(k) && out[k] !== undefined ? [].concat(out[k], v) : v;
         } else out._.push(a);
     }
     return out;
@@ -469,6 +478,71 @@ function parseArgv(argv) {
 
 async function readIfExists(p) {
     try { return await fs.readFile(p, 'utf8'); } catch { return null; }
+}
+
+/** Taille max d'un fichier du repo lu pour résoudre une ancre (au-delà : existence seule). */
+const DEFAULT_MAX_FILE_BYTES = 1024 * 1024;
+
+/** Nombre de lignes d'un texte. Un `\n` final ne crée pas de ligne de plus. */
+export function countLines(text) {
+    const s = String(text ?? '');
+    if (s === '') return 0;
+    return s.split('\n').length - (s.endsWith('\n') ? 1 : 0);
+}
+
+/**
+ * Fichiers visés par les ancres internes des items RÉSOLU (pur, sans I/O).
+ * Ce sont les seuls fichiers du repo dont l'audit a besoin de lire le texte.
+ * @returns {string[]} chemins ou basenames tels qu'écrits dans les ancres
+ */
+export function anchorTargets(notes = [], opts = {}) {
+    const targets = new Set();
+    for (const n of notes) {
+        for (const it of parseNoteItems(n.text, opts)) {
+            if (!it.resolved) continue;
+            for (const a of it.anchors) targets.add(a.file);
+        }
+    }
+    return [...targets];
+}
+
+/**
+ * Construit l'index `repoFiles` à partir d'une liste de chemins (ex. `git ls-files`).
+ *
+ * Ne lit QUE les fichiers qu'une ancre peut viser (même règle de suffixe que
+ * `resolveAnchor`). Lire le texte de chaque fichier listé faisait tomber Node en
+ * heap out of memory sur un repo qui versionne des centaines de Mo d'images : le
+ * gate pre-push mourait avant d'auditer quoi que ce soit.
+ * Un fichier visé mais trop gros (> maxBytes) ou binaire (octet nul) est gardé pour
+ * son existence seule : ni ligne ni symbole vérifiés, donc jamais de faux dangling.
+ *
+ * @param {string[]} paths
+ * @param {Array<{path,text}>} notes
+ * @param {Object} [options]
+ * @param {number} [options.maxBytes] — défaut 1 Mio
+ * @param {{stat:Function, readFile:Function}} [options.io] — injection pour les tests
+ * @returns {Promise<Map<string,{lineCount?:number,text?:string,skipped?:string}>>}
+ */
+export async function loadRepoFiles(paths = [], notes = [], options = {}) {
+    const maxBytes = Number.isFinite(options.maxBytes) ? options.maxBytes : DEFAULT_MAX_FILE_BYTES;
+    const io = { stat: fs.stat, readFile: fs.readFile, ...(options.io || {}) };
+    const targets = anchorTargets(notes, options.parseOpts);
+    const repoFiles = new Map();
+    if (!targets.length) return repoFiles;
+
+    for (const p of new Set(paths.filter(Boolean))) {
+        if (!targets.some(t => p === t || p.endsWith('/' + t))) continue;
+        let st;
+        try { st = await io.stat(p); } catch { continue; } // listé mais absent du disque
+        if (typeof st.isFile === 'function' && !st.isFile()) continue;
+        if (st.size > maxBytes) { repoFiles.set(p, { skipped: 'too-large' }); continue; }
+        let buf;
+        try { buf = await io.readFile(p); } catch { continue; }
+        if (buf.subarray(0, 8000).includes(0)) { repoFiles.set(p, { skipped: 'binary' }); continue; }
+        const text = buf.toString('utf8');
+        repoFiles.set(p, { lineCount: countLines(text), text });
+    }
+    return repoFiles;
 }
 
 async function main(argv) {
@@ -484,6 +558,9 @@ async function main(argv) {
             '  --exclude <a,b>       basenames à ignorer (défaut: README.md,INBOX.md)',
             '  --repo-files <f>      liste de chemins (un par ligne) pour résoudre les ancres',
             '                        ex: git ls-files > .cache/files.txt',
+            '                        (seuls les fichiers visés par une ancre sont lus)',
+            '  --max-file-bytes <n>  au-delà, fichier visé vérifié en existence seule',
+            '                        (défaut: 1048576)',
             '  --changed <f>         liste de fichiers modifiés → items ouverts concernés',
             '                        ex: git diff --name-only origin/main... > .cache/changed.txt',
             '  --baseline <f.json>   empreintes connues, dégradées en avertissement',
@@ -521,12 +598,8 @@ async function main(argv) {
     if (typeof args['repo-files'] === 'string') {
         const raw = await readIfExists(args['repo-files']);
         if (raw !== null) {
-            repoFiles = new Map();
-            for (const p of raw.split(/\r?\n/).filter(Boolean)) {
-                const text = await readIfExists(p);
-                if (text === null) continue;
-                repoFiles.set(p, { lineCount: text.split('\n').length, text });
-            }
+            const maxBytes = args['max-file-bytes'] !== undefined ? Number(args['max-file-bytes']) : undefined;
+            repoFiles = await loadRepoFiles(raw.split(/\r?\n/), notes, { maxBytes });
         }
     }
 
