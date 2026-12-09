@@ -264,7 +264,7 @@ test('formatAuditReport: liste les items à clore quand des fichiers ont bougé'
 
 // ── CLI : chargement borné de --repo-files ───────────────────────────────────
 
-import { loadRepoFiles, countLines, anchorTargets } from '../src/audit/audit.js';
+import { loadRepoFiles, countLines, anchorTargets, parseArgv } from '../src/audit/audit.js';
 import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -340,4 +340,24 @@ test('CLI --repo-files: ancre une ligne après la fin du fichier = dangling', as
     const err = await run(process.execPath, [AUDIT_CLI, 'notes', '--repo-files', 'files.txt'], { cwd: dir }).catch(e => e);
     assert.equal(err.code, 1);
     assert.match(err.stdout, /ligne 4 hors bornes \(src\/f\.js = 3 lignes\)/);
+});
+
+test('parseArgv: --index répétable accumule, les autres options gardent la dernière valeur', () => {
+    const a = parseArgv(['notes', '--index', 'A.md', '--index=B.md', '--plan', 'p1.json', '--plan', 'p2.json']);
+    assert.deepEqual(a.index, ['A.md', 'B.md']);
+    assert.equal(a.plan, 'p2.json');
+    assert.equal(parseArgv(['n', '--index', 'A.md']).index, 'A.md');
+});
+
+test('CLI: deux --index sont audités tous les deux (stale-index sur chacun)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'nb-audit-idx-'));
+    await mkdir(join(dir, 'notes'));
+    await writeFile(join(dir, 'notes/n.md'), '- [2026-07-01] Item ouvert.\n');
+    await writeFile(join(dir, 'notes/A.md'), '# A\nDernière mise à jour : 2026-01-01\n');
+    await writeFile(join(dir, 'notes/B.md'), '# B\nDernière mise à jour : 2026-01-01\n');
+    const err = await run(process.execPath, [AUDIT_CLI, 'notes', '--index', 'notes/A.md', '--index', 'notes/B.md'], { cwd: dir }).catch(e => e);
+    assert.equal(err.code, 1);
+    assert.match(err.stdout, /Index périmé .* — 2/);
+    assert.match(err.stdout, /notes\/A\.md:1/);
+    assert.match(err.stdout, /notes\/B\.md:1/);
 });

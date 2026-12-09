@@ -455,13 +455,22 @@ export function flattenPlanRefs(plan, refKey = 'notes_ref') {
     return groups.flatMap(g => (g && Array.isArray(g[refKey]) ? g[refKey] : []));
 }
 
-function parseArgv(argv) {
+/**
+ * Options qu'on peut répéter (`--index a.md --index b.md`). Les autres gardent la
+ * dernière valeur. Sans cette liste, chaque `--index` écrasait le précédent : l'aide
+ * annonçait « répétable » mais seul le dernier index était audité, les autres étaient
+ * lus comme de simples fichiers de notes.
+ */
+const REPEATABLE_FLAGS = new Set(['index']);
+
+export function parseArgv(argv) {
     const out = { _: [] };
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i];
         if (a.startsWith('--')) {
             const [k, inline] = a.slice(2).split('=');
-            out[k] = inline !== undefined ? inline : (argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : true);
+            const v = inline !== undefined ? inline : (argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : true);
+            out[k] = REPEATABLE_FLAGS.has(k) && out[k] !== undefined ? [].concat(out[k], v) : v;
         } else out._.push(a);
     }
     return out;
