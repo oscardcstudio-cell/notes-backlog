@@ -261,3 +261,83 @@ test('formatAuditReport: liste les items à clore quand des fichiers ont bougé'
     );
     assert.match(out, /Vérifier dans le code/);
 });
+
+// ── CLI : chargement borné de --repo-files ───────────────────────────────────
+
+import { loadRepoFiles, countLines, anchorTargets } from '../src/audit/audit.js';
+import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+
+const AUDIT_CLI = fileURLToPath(new URL('../src/audit/audit.js', import.meta.url));
+const run = promisify(execFile);
+
+/** Faux fs : compte les lectures, sert un contenu par chemin. */
+function fakeIo(files) {
+    const reads = [];
+    return {
+        reads,
+        io: {
+            stat: async p => {
+                if (!(p in files)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+                return { size: Buffer.byteLength(files[p]), isFile: () => true };
+            },
+            readFile: async p => { reads.push(p); return Buffer.from(files[p]); },
+        },
+    };
+}
+
+const noteAvecAncre = [{
+    path: 'notes/n.md',
+    text: '- [2026-07-01] ~~**[X]**~~ RÉSOLU [2026-07-02] — `Form.tsx:STATUS` posé.\n- [2026-07-03] Ouvert, cite `src/autre.ts:12`.\n',
+}];
+
+test('anchorTargets: seules les ancres des items RÉSOLU comptent', () => {
+    assert.deepEqual(anchorTargets(noteAvecAncre), ['Form.tsx']);
+});
+
+test('loadRepoFiles: ne lit que les fichiers visés par une ancre (pas toute la liste)', async () => {
+    const files = { 'src/Form.tsx': 'const STATUS = 1;\n', 'assets/photo.jpg': 'x'.repeat(50), 'src/autre.ts': 'a\n' };
+    const { io, reads } = fakeIo(files);
+    const paths = [...Object.keys(files), ...Array.from({ length: 5000 }, (_, i) => `img/${i}.png`)];
+    const rf = await loadRepoFiles(paths, noteAvecAncre, { io });
+    assert.deepEqual(reads, ['src/Form.tsx']);
+    assert.deepEqual([...rf.keys()], ['src/Form.tsx']);
+    assert.equal(rf.get('src/Form.tsx').lineCount, 1);
+});
+
+test('loadRepoFiles: fichier visé trop gros ou binaire = existence seule, jamais lu en texte', async () => {
+    const note = [{ path: 'n.md', text: '- [2026-07-01] ~~X~~ RÉSOLU — `big.json:42` et `logo.png:1` et `vendor.js:FOO`.\n' }];
+    const { io, reads } = fakeIo({ 'data/big.json': '{}'.repeat(600), 'logo.png': 'PNG\u0000\u0001', 'vendor.js': 'var BAR;' });
+    const rf = await loadRepoFiles(['data/big.json', 'logo.png', 'vendor.js'], note, { io, maxBytes: 1000 });
+    assert.deepEqual(rf.get('data/big.json'), { skipped: 'too-large' });
+    assert.deepEqual(rf.get('logo.png'), { skipped: 'binary' });
+    assert.ok(!reads.includes('data/big.json'), 'le fichier trop gros ne doit pas être lu');
+    // Existence seule : pas de faux dangling sur ligne/symbole non vérifiables…
+    const { findings } = auditNotes({ notes: note, repoFiles: rf });
+    const msgs = findings.filter(f => f.kind === 'dangling-anchor').map(f => f.detail);
+    // … mais le fichier lu normalement reste vérifié (FOO absent de vendor.js).
+    assert.equal(msgs.length, 1);
+    assert.match(msgs[0], /FOO/);
+});
+
+test('countLines: un saut de ligne final ne compte pas pour une ligne', () => {
+    assert.equal(countLines(''), 0);
+    assert.equal(countLines('a'), 1);
+    assert.equal(countLines('a\nb\nc\n'), 3);
+    assert.equal(countLines('a\nb\nc'), 3);
+});
+
+test('CLI --repo-files: ancre une ligne après la fin du fichier = dangling', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'nb-audit-'));
+    await mkdir(join(dir, 'notes')); await mkdir(join(dir, 'src'));
+    await writeFile(join(dir, 'src/f.js'), 'a\nb\nc\n');
+    await writeFile(join(dir, 'notes/n.md'), '- [2026-07-01] ~~**[X]**~~ RÉSOLU [2026-07-02] — `src/f.js:4` posé.\n');
+    await writeFile(join(dir, 'files.txt'), 'src/f.js\n');
+    const err = await run(process.execPath, [AUDIT_CLI, 'notes', '--repo-files', 'files.txt'], { cwd: dir }).catch(e => e);
+    assert.equal(err.code, 1);
+    assert.match(err.stdout, /ligne 4 hors bornes \(src\/f\.js = 3 lignes\)/);
+});
